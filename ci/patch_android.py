@@ -34,3 +34,36 @@ for g in [pathlib.Path('android/app/build.gradle.kts'), pathlib.Path('android/ap
         g.write_text(t)
         print('patch', g)
 print(s)
+
+# i plugin vecchi (es. flutter_blue_plus 1.34) compilano contro android-33: li porto tutti a 35.
+# Il blocco va messo PRIMA di evaluationDependsOn, quindi in cima al file. Riflessione: niente classi AGP nel classpath.
+root = pathlib.Path('android/build.gradle.kts')
+if root.exists():
+    t = root.read_text()
+    blocco = '''subprojects {
+    afterEvaluate {
+        val ext = extensions.findByName("android")
+        if (ext != null && project.name != "app") {
+            try {
+                ext.javaClass.getMethod("setCompileSdk", Integer::class.javaObjectType).invoke(ext, 35)
+            } catch (e: Exception) {
+                println("compileSdk non cambiato per " + project.name + ": " + e)
+            }
+        }
+    }
+}
+
+'''
+    if 'setCompileSdk' not in t:
+        root.write_text(blocco + t)
+        print('patch', root)
+else:
+    g = pathlib.Path('android/build.gradle')
+    t = g.read_text()
+    if 'compileSdkVersion 35' not in t:
+        g.write_text('''subprojects {
+    afterEvaluate { p -> if (p.hasProperty("android") && p.name != "app") { p.android.compileSdkVersion 35 } }
+}
+
+''' + t)
+        print('patch', g)
