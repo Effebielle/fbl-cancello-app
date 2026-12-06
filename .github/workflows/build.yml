@@ -1,0 +1,47 @@
+name: Compila app Android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Genera le cartelle Android
+        run: |
+          flutter create --platforms=android --org it.effebielle --project-name fbl_cancello .
+          python3 ci/patch_android.py
+      - name: Chiave di firma fissa (cosi' gli aggiornamenti si installano sopra)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore; echo "uso la chiave del repository"; else echo "ATTENZIONE: manca il secret KEYSTORE_B64"; fi
+      - name: Compila
+        run: |
+          flutter pub get
+          flutter build apk --release
+          VER=$(grep '^version:' pubspec.yaml | sed 's/version: //; s/+.*//')
+          cp build/app/outputs/flutter-apk/app-release.apk fbl-cancello.apk
+          echo "VER=$VER" >> $GITHUB_ENV
+      - name: Pubblica (Release "ultima")
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VER }}-${{ github.run_number }}
+          name: FBL Cancello ${{ env.VER }} (build ${{ github.run_number }})
+          make_latest: true
+          files: fbl-cancello.apk
