@@ -7,13 +7,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const versioneApp = '1.0.0';
+const versioneApp = '1.1.0';
 final uuidSrv = Guid('6e7a0001-f8b1-4c3a-9b1e-0fb1ca2c0001');
 final uuidCmd = Guid('6e7a0002-f8b1-4c3a-9b1e-0fb1ca2c0001');
 final uuidSta = Guid('6e7a0003-f8b1-4c3a-9b1e-0fb1ca2c0001');
@@ -38,6 +39,7 @@ class AppCancello extends StatelessWidget {
 // ---------------- impostazioni ----------------
 class Impostazioni {
   String haUrl = '';
+  String haUrlFuori = '';
   String haToken = '';
   String pin = '';
   String btNome = 'FBL-Cancello';
@@ -54,6 +56,7 @@ class Impostazioni {
   Future<void> carica() async {
     final p = await SharedPreferences.getInstance();
     haUrl = p.getString('haUrl') ?? haUrl;
+    haUrlFuori = p.getString('haUrlFuori') ?? haUrlFuori;
     btNome = p.getString('btNome') ?? btNome;
     entStato = p.getString('entStato') ?? entStato;
     entApertura = p.getString('entApertura') ?? entApertura;
@@ -69,6 +72,7 @@ class Impostazioni {
   Future<void> salva() async {
     final p = await SharedPreferences.getInstance();
     await p.setString('haUrl', haUrl);
+    await p.setString('haUrlFuori', haUrlFuori);
     await p.setString('btNome', btNome);
     await p.setString('entStato', entStato);
     await p.setString('entApertura', entApertura);
@@ -108,7 +112,7 @@ class Cancello extends ChangeNotifier {
 
   Future<void> collegaAuto() async {
     if (await _btDisponibile() && await collegaBt()) return;
-    if (imp.haUrl.isNotEmpty && imp.haToken.isNotEmpty) {
+    if ((imp.haUrl.isNotEmpty || imp.haUrlFuori.isNotEmpty) && imp.haToken.isNotEmpty) {
       await collegaRete();
     } else {
       info = 'Cancello non trovato in Bluetooth e Home Assistant non configurato: apri le impostazioni (⚙).';
@@ -197,22 +201,32 @@ class Cancello extends ChangeNotifier {
 
   // ---- Home Assistant
   Map<String, String> get _hdr => {'Authorization': 'Bearer ${imp.haToken}', 'Content-Type': 'application/json'};
-  String get _base => imp.haUrl.endsWith('/') ? imp.haUrl.substring(0, imp.haUrl.length - 1) : imp.haUrl;
+  String _urlAttivo = '';
+  bool daFuori = false;
+  String get _base => _urlAttivo.endsWith('/') ? _urlAttivo.substring(0, _urlAttivo.length - 1) : _urlAttivo;
 
+  // prova prima l'indirizzo di casa, poi quello da fuori (Nabu Casa / Cloudflare / VPN)
   Future<void> collegaRete() async {
     await scollega();
     info = 'Mi collego a Home Assistant...';
     notifyListeners();
-    if (await _leggiRete()) {
-      via = Via.rete;
-      info = 'Collegato a Home Assistant';
-      _timerRete = Timer.periodic(const Duration(seconds: 2), (_) => _leggiRete());
+    final prove = <String>[if (imp.haUrl.isNotEmpty) imp.haUrl, if (imp.haUrlFuori.isNotEmpty) imp.haUrlFuori];
+    for (final u in prove) {
+      _urlAttivo = u;
+      daFuori = u == imp.haUrlFuori && u != imp.haUrl;
+      if (await _leggiRete()) {
+        via = Via.rete;
+        info = daFuori ? 'Collegato a Home Assistant da fuori casa' : 'Collegato a Home Assistant (rete di casa)';
+        _timerRete = Timer.periodic(const Duration(seconds: 2), (_) => _leggiRete());
+        notifyListeners();
+        return;
+      }
     }
     notifyListeners();
   }
 
   Future<String?> _stato(String ent) async {
-    final r = await http.get(Uri.parse('$_base/api/states/$ent'), headers: _hdr).timeout(const Duration(seconds: 6));
+    final r = await http.get(Uri.parse('$_base/api/states/$ent'), headers: _hdr).timeout(const Duration(seconds: 4));
     if (r.statusCode == 401) throw 'token non valido';
     if (r.statusCode != 200) return null;
     return (jsonDecode(r.body) as Map)['state']?.toString();
@@ -304,7 +318,6 @@ class _PaginaCancelloState extends State<PaginaCancello> with WidgetsBindingObse
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
-    // tornando all'app ricollego se serve
     if (s == AppLifecycleState.resumed && g.via == Via.nessuna) g.collegaAuto();
   }
 
@@ -316,11 +329,8 @@ class _PaginaCancelloState extends State<PaginaCancello> with WidgetsBindingObse
     return const Color(0xFF9AA3AE);
   }
 
-  Future<void> _premi(String c) async {
-    if (c != 'STOP' && c != 'SBLOCCA' && c != 'BLOCCA') {
-      final ok = await showDialog<bool>(context: context, builder: (_) => DialogoConferma(comando: c));
-      if (ok != true) return;
-    }
+  // il comando parte quando il tasto e' stato tenuto premuto abbastanza (STOP subito)
+  Future<void> _esegui(String c) async {
     final serveImpronta = (g.via == Via.rete && g.imp.improntaRete) || (g.via == Via.bluetooth && g.imp.improntaBt);
     if (serveImpronta && c != 'STOP') {
       try {
@@ -338,24 +348,25 @@ class _PaginaCancelloState extends State<PaginaCancello> with WidgetsBindingObse
 
   @override
   Widget build(BuildContext context) {
-    final st = g.stato + (g.bloccato ? ' · BLOCCATO' : '');
-    Widget btn(String c, String etichetta, IconData ic, Color col) => Expanded(
+    final attivo = g.via != Via.nessuna && !g.occupato;
+    final st = g.stato + (g.bloccato ? '\nBLOCCATO' : '');
+    final (IconData icona, String testoVia) = switch (g.via) {
+      Via.bluetooth => (Icons.bluetooth_connected, 'Bluetooth · vicino al cancello'),
+      Via.rete => (g.daFuori ? Icons.public : Icons.wifi, g.daFuori ? 'Internet · da fuori casa' : 'WiFi di casa'),
+      Via.nessuna => (Icons.link_off, 'Non collegato · tocca per riprovare'),
+    };
+    Widget tasto(String c, String etichetta, IconData ic, Color col, {bool subito = false}) => Expanded(
           child: Padding(
-            padding: const EdgeInsets.all(5),
-            child: FilledButton.icon(
-              style: FilledButton.styleFrom(backgroundColor: col, foregroundColor: Colors.white, minimumSize: const Size(0, 64), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
-              onPressed: g.via == Via.nessuna || g.occupato ? null : () => _premi(c),
-              icon: Icon(ic),
-              label: Text(etichetta, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-            ),
+            padding: const EdgeInsets.all(6),
+            child: TastoTenuto(etichetta: etichetta, icona: ic, colore: col, attivo: attivo, subito: subito, onComando: () => _esegui(c)),
           ),
         );
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FBL Cancello'),
+        title: const Text('FBL Cancello', style: TextStyle(fontWeight: FontWeight.w700)),
         actions: [
           IconButton(
-              icon: const Icon(Icons.settings),
+              icon: const Icon(Icons.settings, size: 28),
               onPressed: () async {
                 await Navigator.push(context, MaterialPageRoute(builder: (_) => PaginaImpostazioni(imp: g.imp)));
                 g.collegaAuto();
@@ -364,39 +375,54 @@ class _PaginaCancelloState extends State<PaginaCancello> with WidgetsBindingObse
       ),
       body: RefreshIndicator(
         onRefresh: () => g.collegaAuto(),
-        child: ListView(padding: const EdgeInsets.all(14), children: [
-          Row(children: [
-            Chip(
-              avatar: Icon(g.via == Via.bluetooth ? Icons.bluetooth_connected : g.via == Via.rete ? Icons.cloud_done : Icons.link_off, size: 18),
-              label: Text(g.via == Via.bluetooth ? 'Bluetooth' : g.via == Via.rete ? 'Home Assistant' : 'non collegato'),
+        child: ListView(padding: const EdgeInsets.fromLTRB(14, 4, 14, 20), children: [
+          // una sola riga di collegamento: l'app sceglie da sola (Bluetooth se vicino, altrimenti Home Assistant)
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => g.collegaAuto(),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(children: [
+                  Icon(icona, size: 24),
+                  const SizedBox(width: 10),
+                  Expanded(child: Text(testoVia, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+                  const Icon(Icons.refresh, size: 22),
+                ]),
+              ),
             ),
-            const Spacer(),
-            TextButton.icon(onPressed: () => g.collegaBt(), icon: const Icon(Icons.bluetooth), label: const Text('Bluetooth')),
-            TextButton.icon(onPressed: () => g.collegaRete(), icon: const Icon(Icons.wifi), label: const Text('Rete')),
-          ]),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 26, horizontal: 12),
-            decoration: BoxDecoration(color: _colore(g.stato), borderRadius: BorderRadius.circular(16)),
-            child: Text(st, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w800)),
           ),
-          const SizedBox(height: 10),
-          if (g.apertura != null) ...[
-            LinearProgressIndicator(value: (g.apertura!.clamp(0, 100)) / 100, minHeight: 10, borderRadius: BorderRadius.circular(5)),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 12),
+            decoration: BoxDecoration(color: _colore(g.stato), borderRadius: BorderRadius.circular(16)),
+            child: Text(st, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w800, height: 1.15)),
+          ),
+          const SizedBox(height: 8),
+          if (g.apertura != null && g.apertura! > 3) ...[
+            LinearProgressIndicator(value: (g.apertura!.clamp(0, 100)) / 100, minHeight: 8, borderRadius: BorderRadius.circular(4)),
             const SizedBox(height: 4),
-            Text('Aperto al ${g.apertura} %', textAlign: TextAlign.center),
+            Text('Aperto al ${g.apertura} %', textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
           ],
-          if (g.countdown >= 0) Padding(padding: const EdgeInsets.only(top: 6), child: Text('Chiusura automatica tra ${_mmss(g.countdown)}', textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.bold))),
-          const SizedBox(height: 14),
-          Row(children: [btn('APRI', 'APRI', Icons.directions_car, const Color(0xFF2E7D32)), btn('PEDONALE', 'PEDONALE', Icons.directions_walk, const Color(0xFF00897B))]),
-          Row(children: [btn('CHIUDI', 'CHIUDI', Icons.arrow_back, const Color(0xFF1565C0)), btn('STOP', 'STOP', Icons.pan_tool, const Color(0xFFC62828))]),
-          Row(children: [btn(g.bloccato ? 'SBLOCCA' : 'BLOCCA', g.bloccato ? 'SBLOCCA' : 'BLOCCA', g.bloccato ? Icons.lock_open : Icons.lock, const Color(0xFF6A1B9A))]),
+          if (g.countdown >= 0)
+            Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('Si chiude da solo tra ${_mmss(g.countdown)}', textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
           const SizedBox(height: 10),
-          if (g.esito.isNotEmpty) Text(g.esito, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          Text(g.info, textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
-          const SizedBox(height: 18),
-          Text('Telecomando e chiave funzionano sempre. Le sicurezze restano alle fotocellule FAAC.\nApp $versioneApp',
+          Text('Tieni premuto il tasto per 2 secondi', textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodyMedium),
+          const SizedBox(height: 4),
+          Row(children: [tasto('APRI', 'APRI', Icons.directions_car, const Color(0xFF2E7D32)), tasto('PEDONALE', 'PEDONALE', Icons.directions_walk, const Color(0xFF00897B))]),
+          Row(children: [tasto('CHIUDI', 'CHIUDI', Icons.arrow_back, const Color(0xFF1565C0)), tasto('STOP', 'STOP', Icons.pan_tool, const Color(0xFFC62828), subito: true)]),
+          Row(children: [
+            tasto(g.bloccato ? 'SBLOCCA' : 'BLOCCA', g.bloccato ? 'SBLOCCA' : 'BLOCCA', g.bloccato ? Icons.lock_open : Icons.lock, const Color(0xFF6A1B9A)),
+          ]),
+          const SizedBox(height: 10),
+          if (g.esito.isNotEmpty) Text(g.esito, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          if (g.via == Via.nessuna) Padding(padding: const EdgeInsets.only(top: 6), child: Text(g.info, textAlign: TextAlign.center, style: const TextStyle(fontSize: 14))),
+          const SizedBox(height: 16),
+          Text('STOP funziona con un tocco. Telecomando e chiave funzionano sempre; le sicurezze restano alle fotocellule FAAC.  ·  App $versioneApp',
               textAlign: TextAlign.center, style: Theme.of(context).textTheme.bodySmall),
         ]),
       ),
@@ -404,18 +430,26 @@ class _PaginaCancelloState extends State<PaginaCancello> with WidgetsBindingObse
   }
 }
 
-// conferma: bisogna tenere premuto il pulsante per 1 secondo (niente aperture per sbaglio dalla tasca)
-class DialogoConferma extends StatefulWidget {
-  final String comando;
-  const DialogoConferma({super.key, required this.comando});
+// tasto grande: si riempie mentre lo tieni premuto; a riempimento completo vibra e manda il comando
+class TastoTenuto extends StatefulWidget {
+  final String etichetta;
+  final IconData icona;
+  final Color colore;
+  final bool attivo, subito;
+  final VoidCallback onComando;
+  const TastoTenuto({super.key, required this.etichetta, required this.icona, required this.colore, required this.attivo, required this.onComando, this.subito = false});
   @override
-  State<DialogoConferma> createState() => _DialogoConfermaState();
+  State<TastoTenuto> createState() => _TastoTenutoState();
 }
 
-class _DialogoConfermaState extends State<DialogoConferma> with SingleTickerProviderStateMixin {
-  late final AnimationController a = AnimationController(vsync: this, duration: const Duration(milliseconds: 1000))
+class _TastoTenutoState extends State<TastoTenuto> with SingleTickerProviderStateMixin {
+  late final AnimationController a = AnimationController(vsync: this, duration: const Duration(milliseconds: 2000), reverseDuration: const Duration(milliseconds: 250))
     ..addStatusListener((s) {
-      if (s == AnimationStatus.completed) Navigator.pop(context, true);
+      if (s == AnimationStatus.completed) {
+        HapticFeedback.heavyImpact();
+        widget.onComando();
+        a.value = 0;
+      }
     });
   @override
   void dispose() {
@@ -424,30 +458,46 @@ class _DialogoConfermaState extends State<DialogoConferma> with SingleTickerProv
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: Text('${widget.comando} il cancello?'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('Tieni premuto il pulsante finché la barra è piena.'),
-          const SizedBox(height: 16),
-          GestureDetector(
-            onTapDown: (_) => a.forward(),
-            onTapUp: (_) => a.reverse(),
-            onTapCancel: () => a.reverse(),
-            child: AnimatedBuilder(
-              animation: a,
-              builder: (_, __) => Container(
-                height: 64,
-                decoration: BoxDecoration(borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFF1565C0), width: 2)),
-                child: Stack(children: [
-                  FractionallySizedBox(widthFactor: a.value, child: Container(decoration: BoxDecoration(color: const Color(0xFF1565C0), borderRadius: BorderRadius.circular(12)))),
-                  Center(child: Text('TIENI PREMUTO: ${widget.comando}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16))),
+  Widget build(BuildContext context) {
+    final col = widget.attivo ? widget.colore : widget.colore.withValues(alpha: 0.35);
+    return GestureDetector(
+      onTapDown: !widget.attivo
+          ? null
+          : (_) {
+              if (widget.subito) {
+                HapticFeedback.heavyImpact();
+                widget.onComando();
+              } else {
+                HapticFeedback.selectionClick();
+                a.forward();
+              }
+            },
+      onTapUp: (_) => a.reverse(),
+      onTapCancel: () => a.reverse(),
+      child: AnimatedBuilder(
+        animation: a,
+        builder: (_, __) => Container(
+          height: 92,
+          decoration: BoxDecoration(color: col, borderRadius: BorderRadius.circular(16), boxShadow: const [BoxShadow(blurRadius: 3, offset: Offset(0, 2), color: Color(0x33000000))]),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(children: [
+            // riempimento bianco trasparente che sale da sinistra
+            FractionallySizedBox(widthFactor: a.value, heightFactor: 1, child: Container(color: Colors.white.withValues(alpha: 0.35))),
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(widget.icona, color: Colors.white, size: 30),
+                  const SizedBox(height: 4),
+                  FittedBox(fit: BoxFit.scaleDown, child: Text(widget.etichetta, maxLines: 1, style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800))),
                 ]),
               ),
             ),
-          ),
-        ]),
-        actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Annulla'))],
-      );
+          ]),
+        ),
+      ),
+    );
+  }
 }
 
 class PaginaImpostazioni extends StatefulWidget {
@@ -460,6 +510,7 @@ class PaginaImpostazioni extends StatefulWidget {
 class _PaginaImpostazioniState extends State<PaginaImpostazioni> {
   late final c = {
     'haUrl': TextEditingController(text: widget.imp.haUrl),
+    'haUrlFuori': TextEditingController(text: widget.imp.haUrlFuori),
     'haToken': TextEditingController(text: widget.imp.haToken),
     'pin': TextEditingController(text: widget.imp.pin),
     'btNome': TextEditingController(text: widget.imp.btNome),
@@ -501,11 +552,12 @@ class _PaginaImpostazioniState extends State<PaginaImpostazioni> {
         const Divider(),
         Text('Home Assistant (da casa o da fuori)', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        campo('haUrl', 'Indirizzo Home Assistant', aiuto: 'es. http://192.168.1.192:8123 in casa, oppure l\'indirizzo della VPN / Nabu Casa', tipo: TextInputType.url),
+        campo('haUrl', 'Indirizzo in casa', aiuto: 'es. http://192.168.1.192:8123', tipo: TextInputType.url),
+        campo('haUrlFuori', 'Indirizzo da fuori casa (facoltativo)', aiuto: 'es. https://xxxx.ui.nabu.casa oppure https://casa.tuodominio.it', tipo: TextInputType.url),
         campo('haToken', 'Token di accesso a lunga durata', segreto: true, vedi: vediToken, occhio: () => setState(() => vediToken = !vediToken),
             aiuto: 'In Home Assistant: profilo utente → Sicurezza → Token di accesso a lunga durata → Crea token'),
         SwitchListTile(title: const Text('Chiedi impronta per i comandi via rete'), value: i.improntaRete, onChanged: (v) => setState(() => i.improntaRete = v)),
-        ExpansionTile(title: const Text('Nomi delle entità (avanzato)'), children: [
+        ExpansionTile(title: const Text('Avanzate (non serve toccarle)'), subtitle: const Text('Nomi dei sensori di Home Assistant, già giusti'), children: [
           campo('entStato', 'Sensore stato'),
           campo('entApertura', 'Sensore apertura %'),
           campo('entCountdown', 'Sensore chiusura automatica tra'),
@@ -516,6 +568,7 @@ class _PaginaImpostazioniState extends State<PaginaImpostazioni> {
         FilledButton(
           onPressed: () async {
             i.haUrl = c['haUrl']!.text.trim();
+            i.haUrlFuori = c['haUrlFuori']!.text.trim();
             i.haToken = c['haToken']!.text.trim();
             i.pin = c['pin']!.text.trim();
             i.btNome = c['btNome']!.text.trim();
